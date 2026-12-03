@@ -1,275 +1,219 @@
+"""Endpoints that hand ERPNext records to Tally, and track what has been synced.
 
-from __future__ import unicode_literals
-import frappe, json
+Every read applies the calling user's ERPNext permissions.
+"""
 
-@frappe.whitelist()
+import frappe
+from frappe import _
+
+from express_tally.utils import load_payload, require, require_tally_role
+
+SYNC_DOCTYPES = (
+    "Customer",
+    "Supplier",
+    "Sales Invoice",
+    "Purchase Invoice",
+    "Payment Entry",
+    "Journal Entry",
+    "Stock Entry",
+)
+
+BATCH_SIZE = 100
+
+
+def _request(*required):
+    require_tally_role()
+    payload = load_payload()
+    require(payload, *required)
+    return payload
+
+
+def _pending(doctype, fields, filters):
+    """Oldest unsynced records the user is allowed to read."""
+    frappe.has_permission(doctype, "read", throw=True)
+
+    columns = frappe.get_meta(doctype).get_valid_columns()
+
+    return frappe.get_list(
+        doctype,
+        fields=[field for field in fields if field in columns],
+        filters={**filters, "is_synced": ["!=", "Yes"]},
+        order_by="creation asc",
+        limit_page_length=BATCH_SIZE,
+    )
+
+
+def _full_doc(doctype, name):
+    doc = frappe.get_doc(doctype, name)
+    doc.check_permission("read")
+    doc.apply_fieldlevel_read_permissions()
+    return doc
+
+
+def _with_documents(rows, doctype, key):
+    for row in rows:
+        row[key] = _full_doc(doctype, row["name"])
+    return rows
+
+
+def _linked(doctype, party_type, party_name, order_field):
+    """Preferred Address or Contact of a party, if the user may read it."""
+    names = frappe.db.get_all(
+        "Dynamic Link",
+        filters={"parenttype": doctype, "link_doctype": party_type, "link_name": party_name},
+        pluck="parent",
+    )
+    if not names:
+        return None
+
+    preferred = frappe.db.get_all(
+        doctype,
+        filters={"name": ["in", names]},
+        pluck="name",
+        order_by=f"{order_field} desc, creation asc",
+        limit=1,
+    )
+    if not preferred or not frappe.has_permission(doctype, "read", doc=preferred[0]):
+        return None
+
+    return _full_doc(doctype, preferred[0])
+
+
+@frappe.whitelist(methods=["POST"])
 def customer():
+    payload = _request("company")
+    customers = _pending(
+        "Customer",
+        ["name", "customer_name", "company", "customer_primary_address", "gst_category",
+         "modified", "tax_id", "email_id", "mobile_no", "pan", "first_name", "is_synced"],
+        {"company": payload["company"]},
+    )
 
-    payload = json.loads(frappe.request.data)
-    customers = frappe.db.get_all(
-        'Customer',
-        fields=['name', 'customer_name', 'company', 'customer_primary_address', 'gst_category', 'modified', 'tax_id', 'email_id', 'mobile_no','pan', 'first_name', 'is_synced'],
-        filters={ 
-            # 'modified' : ['>', payload['date']],
-            'company': payload['company'],
-            'is_synced': ['!=', 'Yes']
-            },
-        limit=100
-        )
-    if customers:
-        for customer in customers:
-            primary_address = customer['customer_primary_address']
-
-            if primary_address:
-                address = frappe.get_doc('Address', primary_address)
-
-                if address:
-                    customer['taddress'] = address
-                else:
-                    customer['taddress'] = {}
+    for row in customers:
+        primary = row.get("customer_primary_address")
+        if primary and frappe.has_permission("Address", "read", doc=primary):
+            row["taddress"] = _full_doc("Address", primary)
+        else:
+            row["taddress"] = _linked("Address", "Customer", row["name"], "is_primary_address") or {}
 
     return customers
 
-@frappe.whitelist()
+
+@frappe.whitelist(methods=["POST"])
 def supplier():
+    payload = _request("company")
+    suppliers = _pending(
+        "Supplier",
+        ["name", "supplier_name", "company", "gst_category", "modified", "is_synced"],
+        {"company": payload["company"]},
+    )
 
-    payload = json.loads(frappe.request.data)
-    suppliers = frappe.db.get_all(
-        'Supplier',
-        fields=['name', 'supplier_name', 'company', 'gst_category', 'modified', 'is_synced'],
-        filters={ 
-            # 'modified' : ['>', payload['date']],
-            'company': payload['company'],
-            'is_synced': ['!=', 'Yes']
-            },
-        limit=100
-        )
-    if suppliers:
-        for supplier in suppliers:
-            supplier_name = supplier['name']
+    for row in suppliers:
+        row["taddress"] = _linked("Address", "Supplier", row["name"], "is_primary_address") or {}
 
-            if supplier_name:
-                
-                if frappe.db.exists('Address', supplier_name + '-Billing'):
-                    address = frappe.get_doc('Address', supplier_name + '-Billing')
-                    supplier['taddress'] = address
-                else:
-                    supplier['taddress'] = {}
-
-            # get contact details of suppliers
-
-            parent = frappe.db.sql("""
-                SELECT 
-                    parent
-                FROM `tabDynamic Link`
-                WHERE parenttype = 'Contact' AND link_doctype = 'Supplier' AND link_name = %s
-            """, supplier_name, as_dict=1)
-
-            #supplier['p'] = parent
-            if len(parent) > 0:
-                contact = frappe.get_doc('Contact', parent[0]['parent'])
-                supplier['email_id'] = contact.email_id
-                supplier['mobile_no'] = contact.mobile_no
-                supplier['first_name'] = contact.first_name
+        contact = _linked("Contact", "Supplier", row["name"], "is_primary_contact")
+        if contact:
+            row["email_id"] = contact.email_id
+            row["mobile_no"] = contact.mobile_no
+            row["first_name"] = contact.first_name
 
     return suppliers
 
-@frappe.whitelist()
+
+@frappe.whitelist(methods=["POST"])
 def journal():
-
-    payload = json.loads(frappe.request.data)
-    payments = frappe.db.get_all(
-        'Journal Entry',
-        fields=[
-            'name', 'posting_date', 'docstatus', 'company', 'voucher_type', 'cheque_no', 'cheque_date', 'user_remark', 'amended_from'
-            ],
-        filters={ 
-            'company': payload['company'],
-            'docstatus': ["in", ["1", "2"]],
-            'is_synced': ['!=', 'Yes'],
-            'is_opening': 'No'
-            },
-        limit=100
-        )
-    if payments:
-        for payment in payments:
-            payment_no = payment['name']
-
-            if payment_no:
-                pi_no = frappe.get_doc('Journal Entry', payment_no)
-
-                if pi_no:
-                    payment['treferences'] = pi_no
-                else:
-                    payment['treferences'] = {}
-
-    return payments
+    payload = _request("company")
+    rows = _pending(
+        "Journal Entry",
+        ["name", "posting_date", "docstatus", "company", "voucher_type", "cheque_no",
+         "cheque_date", "user_remark", "amended_from"],
+        {"company": payload["company"], "docstatus": ["in", [1, 2]], "is_opening": "No"},
+    )
+    return _with_documents(rows, "Journal Entry", "treferences")
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def purchase():
-
-    payload = json.loads(frappe.request.data)
-    purchase_invoices = frappe.db.get_all(
-        'Purchase Invoice',
-        fields=[
-            'name', 'posting_date', 'docstatus', 'company', 'base_grand_total', 'base_net_total',
-            'base_rounded_total', 'rounding_adjustment', 'modified', 'is_return', 'supplier', 'supplier_name'
-            ],
-        filters={ 
-            # 'modified' : ['>', payload['date']],
-            'company': payload['company'],
-            'docstatus': 1,
-            'is_synced': ['!=', 'Yes']
-            },
-        limit=100
-        )
-    if purchase_invoices:
-        for purchase_invoice in purchase_invoices:
-            purchase_invoice_no = purchase_invoice['name']
-
-            if purchase_invoice_no:
-                pi_no = frappe.get_doc('Purchase Invoice', purchase_invoice_no)
-
-                if pi_no:
-                    purchase_invoice['tpurchaseinvoice'] = pi_no
-                else:
-                    purchase_invoice['tpurchaseinvoice'] = {}
-
-    return purchase_invoices
+    payload = _request("company")
+    rows = _pending(
+        "Purchase Invoice",
+        ["name", "posting_date", "docstatus", "company", "base_grand_total", "base_net_total",
+         "base_rounded_total", "rounding_adjustment", "modified", "is_return", "supplier",
+         "supplier_name"],
+        {"company": payload["company"], "docstatus": ["in", [1, 2]]},
+    )
+    return _with_documents(rows, "Purchase Invoice", "tpurchaseinvoice")
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def sales():
-
-    payload = json.loads(frappe.request.data)
-    sales_invoices = frappe.db.get_all(
-        'Sales Invoice',
-        fields=[
-            'name', 'posting_date', 'docstatus', 'company', 'base_grand_total', 'base_net_total',
-            'base_rounded_total', 'rounding_adjustment', 'modified', 'is_return', 'customer', 'customer_name'
-            ],
-        filters={ 
-            'posting_date' : ['>=', payload['date']],
-            'company': payload['company'],
-            'docstatus': 1,
-            'is_synced': ['!=', 'Yes']
-            },
-        limit=100
-        )
-    if sales_invoices:
-        for sales_invoice in sales_invoices:
-            sales_invoice_no = sales_invoice['name']
-
-            if sales_invoice_no:
-                pi_no = frappe.get_doc('Sales Invoice', sales_invoice_no)
-
-                if pi_no:
-                    sales_invoice['tsalesinvoice'] = pi_no
-                else:
-                    sales_invoice['tsalesinvoice'] = {}
-
-    return sales_invoices
+    payload = _request("company", "date")
+    rows = _pending(
+        "Sales Invoice",
+        ["name", "posting_date", "docstatus", "company", "base_grand_total", "base_net_total",
+         "base_rounded_total", "rounding_adjustment", "modified", "is_return", "customer",
+         "customer_name"],
+        {"company": payload["company"], "docstatus": ["in", [1, 2]],
+         "posting_date": [">=", payload["date"]]},
+    )
+    return _with_documents(rows, "Sales Invoice", "tsalesinvoice")
 
 
-
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def payments():
+    payload = _request("company")
+    rows = _pending(
+        "Payment Entry",
+        ["name", "posting_date", "docstatus", "company", "party", "party_name", "paid_to",
+         "paid_amount", "remarks", "payment_type", "paid_from"],
+        {"company": payload["company"], "docstatus": ["in", [1, 2]]},
+    )
+    return _with_documents(rows, "Payment Entry", "treferences")
 
-    payload = json.loads(frappe.request.data)
-    payments = frappe.db.get_all(
-        'Payment Entry',
-        fields=[
-            'name', 'posting_date', 'docstatus', 'company', 'party', 'party_name',
-            'paid_to', 'paid_amount', 'remarks', 'payment_type', 'paid_from'
-            ],
-        filters={ 
-            # 'modified' : ['>', payload['date']],
-            'company': payload['company'],
-            'docstatus': 1,
-            # 'is_synced': ['!=', 'Yes']
-            },
-        limit=100
-        )
-    if payments:
-        for payment in payments:
-            payment_no = payment['name']
 
-            if payment_no:
-                pi_no = frappe.get_doc('Payment Entry', payment_no)
-
-                if pi_no:
-                    payment['treferences'] = pi_no
-                else:
-                    payment['treferences'] = {}
-
-    return payments
-
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def stock_journals():
+    payload = _request("company", "branch")
+    branches = [branch.strip() for branch in payload["branch"].split(",") if branch.strip()]
+    rows = _pending(
+        "Stock Entry",
+        ["name", "posting_date", "docstatus", "company", "branch", "amended_from",
+         "naming_series", "remarks", "total_amount", "to_warehouse", "from_warehouse"],
+        {"company": payload["company"], "branch": ["in", branches], "docstatus": ["in", [1, 2]]},
+    )
+    return _with_documents(rows, "Stock Entry", "tstockjournal")
 
-    payload = json.loads(frappe.request.data)
 
-    branch = payload['branch']
-    converted_branch = branch.split(",")
-
-    stock_jvs = frappe.db.get_all(
-        'Stock Entry',
-        fields=[
-            'name', 'posting_date', 'docstatus', 'company',
-            'branch', 'amended_from', 'naming_series', 'remarks', 'total_amount', 'to_warehouse', 'from_warehouse'
-            ],
-        filters={ 
-            # 'modified' : ['>', payload['date']],
-            'company': payload['company'],
-            'branch': ["in", converted_branch],
-            'docstatus': ["in", ["1", "2"]],
-            'is_synced': ['!=', 'Yes'],
-            # 'is_synced': ['!=', 'Yes']
-            },
-        limit=100
-        )
-    if stock_jvs:
-        for sjv in stock_jvs:
-            pi_no = frappe.get_doc('Stock Entry', sjv.get("name"))
-            if pi_no:
-                sjv['tstockjournal'] = pi_no
-            else:
-                sjv['tstockjournal'] = {}
-
-    return stock_jvs
-
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def customer_update():
-    # print(frappe.request.data)
-    _json = json.loads(frappe.request.data)
-    doctype = _json['request_type']
-    doc_data = _json['data']
-    
-    for doc in doc_data:
+    """Mark records as synced. The user needs write permission on each one."""
+    payload = _request("request_type", "data")
+    doctype = payload["request_type"]
+
+    if doctype not in SYNC_DOCTYPES:
+        frappe.throw(_("Doctype {0} cannot be marked as synced").format(doctype), frappe.PermissionError)
+
+    # Check every record before changing any of them.
+    names = []
+    for row in payload["data"]:
+        doc = frappe.get_doc(doctype, row.get("docname"))
+        doc.check_permission("write")
+        names.append(doc.name)
+
+    for name in names:
         frappe.db.set_value(
-            doctype,
-            doc['docname'],
-            {
-                "is_synced": 'Yes',
-                "sync_message": "Success"
-            }
+            doctype, name, {"is_synced": "Yes", "sync_message": "Success"}, update_modified=False
         )
 
-    frappe.db.commit()
+    return {"status": True, "data": names}
 
 
-@frappe.whitelist()
-def update_tally_flag(doc, method):
+def update_tally_flag(doc, method=None):
+    """doc_events hook: queue a record for export after it changes in ERPNext.
 
-    if doc:
-        frappe.db.set_value(
-            doc.doctype,
-            doc.name,
-            {
-                "is_synced": 'No',
-                "sync_message": ""
-            }
-        )
+    Records that came from Tally are left alone so they are not sent back to it.
+    """
+    if doc.flags.from_tally or doc.get("tally_ref") or not doc.meta.has_field("is_synced"):
+        return
 
-        frappe.db.commit()
+    doc.db_set({"is_synced": "No", "sync_message": ""}, update_modified=False)
